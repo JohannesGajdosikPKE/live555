@@ -25,7 +25,7 @@ along with this library; if not, write to the Free Software Foundation, Inc.,
 TLSState::TLSState()
   : isNeeded(False)
 #ifndef NO_OPENSSL
-  , fHasBeenSetup(False), fCtx(NULL), fCon(NULL)
+  , fHasBeenSetup(False), fCon(NULL)
 #endif
 {
 }
@@ -61,19 +61,10 @@ int TLSState::read(u_int8_t* buffer, unsigned bufferSize) {
 }
 
 #ifndef NO_OPENSSL
-void TLSState::initLibrary() {
-  static Boolean SSLLibraryHasBeenInitialized = False;
-  if (!SSLLibraryHasBeenInitialized) {
-    (void)SSL_library_init();
-    SSLLibraryHasBeenInitialized = True;
-  }
-}
-
 void TLSState::reset() {
   if (fHasBeenSetup) SSL_shutdown(fCon);
 
   if (fCon != NULL) { SSL_free(fCon); fCon = NULL; }
-  if (fCtx != NULL) { SSL_CTX_free(fCtx); fCtx = NULL; }
 }
 #endif
 

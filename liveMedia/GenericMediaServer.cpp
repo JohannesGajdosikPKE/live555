@@ -42,7 +42,7 @@ along with this library; if not, write to the Free Software Foundation, Inc.,
 ServerTLSState::ServerTLSState(UsageEnvironment& env)
   : tlsAcceptIsNeeded(False)
 #ifndef NO_OPENSSL
-  , fEnv(env), fCertificateFileName(NULL), fPrivateKeyFileName(NULL)
+  , fEnv(env)
 #endif
 {
 }
@@ -50,29 +50,17 @@ ServerTLSState::ServerTLSState(UsageEnvironment& env)
 ServerTLSState::~ServerTLSState() {
 }
 
-void ServerTLSState
-::setCertificateAndPrivateKeyFileNames(char const* certFileName, char const* privKeyFileName) {
-#ifndef NO_OPENSSL
-  fCertificateFileName = certFileName;
-  fPrivateKeyFileName = privKeyFileName;
-#endif
-}
-
 void ServerTLSState::assignStateFrom(ServerTLSState &from) {
 #ifndef NO_OPENSSL
   isNeeded = from.isNeeded; from.isNeeded = False;
   fHasBeenSetup = from.fHasBeenSetup; from.fHasBeenSetup = False;
-  fCtx = from.fCtx; from.fCtx = nullptr;
   fCon = from.fCon; from.fCon = nullptr;
-
-  fCertificateFileName = from.fCertificateFileName; from.fCertificateFileName = nullptr;
-  fPrivateKeyFileName = from.fPrivateKeyFileName; from.fPrivateKeyFileName = nullptr;
 #endif
 }
 
-int ServerTLSState::accept(int socketNum) {
+int ServerTLSState::accept(int socketNum,SSL_CTX *ctx) {
 #ifndef NO_OPENSSL
-  if (!fHasBeenSetup && !setup(socketNum)) return -1; // error
+  if (!fHasBeenSetup && !setup(socketNum,ctx)) return -1; // error
   
   int sslAcceptResult = SSL_accept(fCon);
   int sslGetErrorResult = SSL_get_error(fCon, sslAcceptResult);
@@ -94,94 +82,100 @@ int ServerTLSState::accept(int socketNum) {
 }
 
 #ifndef NO_OPENSSL
-Boolean ServerTLSState::setup(int socketNum) {
-  do {
-    initLibrary();
 
-    SSL_METHOD const* meth = TLS_server_method();
-    if (meth == NULL) {
-      fEnv << "ServerTLSState::setup: TLS_server_method() failed\n";
-      break;
-    }
+static
+SSL_CTX *InitSSLServerContext(UsageEnvironment &env,char const* certFileName, char const* privKeyFileName) {
+#if OPENSSL_VERSION_NUMBER < 0x30000000L
+  SSL_library_init();
+#else
+  OPENSSL_init_ssl(OPENSSL_INIT_NO_LOAD_CONFIG, NULL);
+#endif
 
-    fCtx = SSL_CTX_new(meth);
-    if (fCtx == NULL) {
-      fEnv << "ServerTLSState::setup: SSL_CTX_new() failed\n";
-      break;
-    }
+  SSL_METHOD const* meth = TLS_server_method();
+  if (meth == NULL) {
+    env << "InitSSLServerContext: TLS_server_method() failed\n";
+    return nullptr;
+  }
 
-    if (0 == SSL_CTX_set_min_proto_version(fCtx, TLS1_3_VERSION)) {
-      fEnv << "ServerTLSState::setup: SSL_CTX_set_min_proto_version(TLS1_3) failed\n";
-      break;
-    }
+  SSL_CTX *ctx = SSL_CTX_new(meth);
+  if (ctx == NULL) {
+    env << "InitSSLServerContext: SSL_CTX_new() failed\n";
+    return nullptr;
+  }
 
-    if (SSL_CTX_set_ecdh_auto(fCtx, 1) != 1) {
-      fEnv << "ServerTLSState::setup: SSL_CTX_set_ecdh_auto(1) failed\n";
-      break;
-    }
+  if (0 == SSL_CTX_set_min_proto_version(ctx, TLS1_3_VERSION)) {
+    env << "InitSSLServerContext: SSL_CTX_set_min_proto_version(TLS1_3) failed\n";
+    return nullptr;
+  }
 
     // CertificateFileName might contain own certificate data instead of a file path
-    const bool bFileContainsCertData = 
-      strstr(fCertificateFileName,"-----BEGIN CERTIFICATE-----") != nullptr;
-    const bool bFileContainsPKeyData =
-      strstr(fPrivateKeyFileName, "-----BEGIN PRIVATE KEY-----") != nullptr;
+  const bool bFileContainsCertData = 
+    strstr(certFileName,"-----BEGIN CERTIFICATE-----") != nullptr;
+  const bool bFileContainsPKeyData =
+    strstr(privKeyFileName, "-----BEGIN PRIVATE KEY-----") != nullptr;
 
     if (bFileContainsCertData && bFileContainsPKeyData)
     {
       using BIO_ptr = std::unique_ptr<BIO, decltype(&BIO_free)>;
       using X509_ptr = std::unique_ptr<X509, decltype(&X509_free)>;
-      using RSA_ptr = std::unique_ptr<RSA, decltype(&RSA_free)>;
       using EVP_PKEY_ptr = std::unique_ptr <EVP_PKEY, decltype(&EVP_PKEY_free)>;
 
-      BIO_ptr cert_bio(BIO_new_mem_buf((const void*) fCertificateFileName, -1), BIO_free);
+      BIO_ptr cert_bio(BIO_new_mem_buf((const void*) certFileName, -1), BIO_free);
       if (!cert_bio.get()) {
-        fEnv << "ServerTLSState::setup: cert_bio creation failed\n";
-        break;
+        env << "InitSSLServerContext: cert_bio creation failed\n";
+        return nullptr;
       }
 
       X509_ptr cert (PEM_read_bio_X509(cert_bio.get(), nullptr, nullptr, nullptr), X509_free);
       if (!cert) {
-        fEnv << "ServerTLSState::setup: PEM_read_bio_X509() failed\n";
-        break;
+        env << "InitSSLServerContext: PEM_read_bio_X509() failed\n";
+        return nullptr;
       }
 
-      if (SSL_CTX_use_certificate(fCtx, cert.get()) != 1) {
-        fEnv << "ServerTLSState::setup: SSL_CTX_use_certificate() failed\n";
-        break;
+      if (SSL_CTX_use_certificate(ctx, cert.get()) != 1) {
+        env << "InitSSLServerContext: SSL_CTX_use_certificate() failed\n";
+        return nullptr;
       }
 
-      BIO_ptr pk_bio(BIO_new_mem_buf((const void*)fPrivateKeyFileName, -1), BIO_free);
+      BIO_ptr pk_bio(BIO_new_mem_buf((const void*)privKeyFileName, -1), BIO_free);
       if (!pk_bio.get()) {
-        fEnv << "ServerTLSState::setup: pk_bio creation failed\n";
-        break;
+        env << "InitSSLServerContext: pk_bio creation failed\n";
+        return nullptr;
       }
 
       EVP_PKEY_ptr pkey(PEM_read_bio_PrivateKey(pk_bio.get(), nullptr, nullptr, nullptr), EVP_PKEY_free);
       if (!pkey) {
-        fEnv << "ServerTLSState::setup: PEM_read_bio_PrivateKey() failed\n";
-        break;
+        env << "InitSSLServerContext: PEM_read_bio_PrivateKey() failed\n";
+        return nullptr;
       }
 
-      if (SSL_CTX_use_PrivateKey(fCtx, pkey.get()) != 1) {
-        fEnv << "ServerTLSState::setup: SSL_CTX_use_PrivateKey() failed\n";
-        break;
+      if (SSL_CTX_use_PrivateKey(ctx, pkey.get()) != 1) {
+        env << "InitSSLServerContext: SSL_CTX_use_PrivateKey() failed\n";
+        return nullptr;
       }
 
     }
     else
     {
-      if (SSL_CTX_use_certificate_chain_file(fCtx, fCertificateFileName) != 1) {
-        fEnv << "ServerTLSState::setup: SSL_CTX_use_certificate_chain_file(" << fCertificateFileName << ") failed\n";
-        break;
+      if (SSL_CTX_use_certificate_chain_file(ctx, certFileName) != 1) {
+        env << "InitSSLServerContext: SSL_CTX_use_certificate_chain_file(" << certFileName << ") failed\n";
+        return nullptr;
       }
 
-      if (SSL_CTX_use_PrivateKey_file(fCtx, fPrivateKeyFileName, SSL_FILETYPE_PEM) != 1) {
-        fEnv << "ServerTLSState::setup: SSL_CTX_use_PrivateKey_file(" << fPrivateKeyFileName << ") failed\n";
-        break;
+      if (SSL_CTX_use_PrivateKey_file(ctx, privKeyFileName, SSL_FILETYPE_PEM) != 1) {
+        env << "InitSSLServerContext: SSL_CTX_use_PrivateKey_file(" << privKeyFileName << ") failed\n";
+        return nullptr;
       }
     }
 
-    fCon = SSL_new(fCtx);
+  return ctx;
+}
+
+Boolean ServerTLSState::setup(int socketNum,SSL_CTX *ctx) {
+  do {
+
+
+    fCon = SSL_new(ctx);
     if (fCon == NULL) {
       fEnv << "ServerTLSState::setup: SSL_new() failed\n";
       break;
@@ -448,7 +442,6 @@ GenericMediaServer
     fServerSocketIPv4(ourSocketIPv4), fServerSocketIPv6(ourSocketIPv6),
     fServerPort(ourPort), fReclamationSeconds(reclamationSeconds),
     fPreviousClientSessionId(0),
-    fTLSCertificateFileName(NULL), fTLSPrivateKeyFileName(NULL),
     nr_of_workers(GetNrOfCores(0,GetCoreFactorFromFile(0.375,env))),
     workers(new std::unique_ptr<Worker>[nr_of_workers]),
     cleanup_called(false) {
@@ -470,7 +463,9 @@ GenericMediaServer::~GenericMediaServer() {
   envir().taskScheduler().turnOffBackgroundReadHandling(fServerSocketIPv6);
   ::closeSocket(fServerSocketIPv6);
 
-  delete[] fTLSCertificateFileName; delete[] fTLSPrivateKeyFileName;
+#ifndef NO_OPENSSL
+  if (fCtx) {SSL_CTX_free(fCtx);fCtx = nullptr;}
+#endif
 }
 
 UsageEnvironment *GenericMediaServer::createNewUsageEnvironment(TaskScheduler &scheduler) {
@@ -645,8 +640,9 @@ void GenericMediaServer::incomingConnectionHandlerOnSocket(int serverSocket) {
 
 void GenericMediaServer
 ::setTLSFileNames(char const* certFileName, char const* privKeyFileName) {
-  delete[] fTLSCertificateFileName; fTLSCertificateFileName = strDup(certFileName);
-  delete[] fTLSPrivateKeyFileName; fTLSPrivateKeyFileName = strDup(privKeyFileName);
+#ifndef NO_OPENSSL
+  fCtx = InitSSLServerContext(envir(),certFileName,privKeyFileName);
+#endif
 }
 
 
@@ -692,8 +688,6 @@ ClientConnection
     envir().taskScheduler().addNrOfUsers(1);
   if (useTLS) {
     // Perform extra processing to handle a TLS connection:
-    fTLS.setCertificateAndPrivateKeyFileNames(ourServer.fTLSCertificateFileName,
-					      ourServer.fTLSPrivateKeyFileName);
     fTLS.isNeeded = True;
 
     fTLS.tlsAcceptIsNeeded = True; // call fTLS.accept() the next time the socket is readable
@@ -751,8 +745,10 @@ void ClientConnection::incomingRequestHandler() {
     // this is called from the tasksceduler, asserting does not hurt:
   envir().taskScheduler().assertSameThread();
   ACCOUNT_GUARD("CC::incomingRequestHandler",envir());
+  int bytesRead;
+#ifndef NO_OPENSSL
   if (fInputTLS->tlsAcceptIsNeeded) { // we need to successfully call fInputTLS->accept() first:
-    const int rc = fInputTLS->accept(fOurSocket);
+    const int rc = fInputTLS->accept(fOurSocket,fOurServer.fCtx);
     if (rc == 0) {
       return; // we need to try again later
     }
@@ -765,13 +761,12 @@ void ClientConnection::incomingRequestHandler() {
 
     fInputTLS->tlsAcceptIsNeeded = False;
     // We can now read data, as usual:
-  }
 
-  int bytesRead;
-  if (fInputTLS->isNeeded) {
     TimeAccounter::Guard guard(account_id_SSLr, envir());
     bytesRead = fInputTLS->read(&fRequestBuffer[fRequestBytesAlreadySeen], fRequestBufferBytesLeft);
-  } else {
+  } else
+#endif
+  {
     struct sockaddr_storage dummy; // 'from' address, meaningless in this case
   
     TimeAccounter::Guard guard(account_id_recv, envir());

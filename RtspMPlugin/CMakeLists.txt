@@ -481,10 +481,18 @@ if (WIN32)
   target_compile_options(${PLUGIN} PUBLIC -DFD_SETSIZE=1024)
   target_compile_options(${PLUGIN} PUBLIC -MT$<$<CONFIG:Debug>:d>)
   target_link_libraries(${PLUGIN} ws2_32)
+  target_link_libraries(${PLUGIN} crypt32)
   target_link_libraries(${PLUGIN} ${OPENSSL_LIBRARY_PATH}/MT$<$<CONFIG:Debug>:d>/libssl_static$<$<CONFIG:Debug>:d>.lib)
   target_link_libraries(${PLUGIN} ${OPENSSL_LIBRARY_PATH}/MT$<$<CONFIG:Debug>:d>/libcrypto_static$<$<CONFIG:Debug>:d>.lib)
   target_compile_options(${TESTPROG} PUBLIC -MT$<$<CONFIG:Debug>:d>)
 else ()
+  set_target_properties(${PLUGIN} PROPERTIES
+    CXX_VISIBILITY_PRESET hidden
+    VISIBILITY_INLINES_HIDDEN ON
+  )
+  target_link_options(${PLUGIN} PRIVATE 
+    "-Wl,--exclude-libs,ALL"
+  )
   target_compile_options(${PLUGIN} PUBLIC -DSOCKLEN_T=socklen_t)
   target_compile_options(${PLUGIN} PUBLIC -g)
   target_link_libraries(${PLUGIN} pthread)

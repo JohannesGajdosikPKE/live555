@@ -252,7 +252,7 @@ private:
 #define RTCMEDIALIB_API __declspec(dllimport)
 #endif
 #else
-#define RTCMEDIALIB_API
+#define RTCMEDIALIB_API __attribute__((visibility("default")))
 #endif
 
 typedef const char *(InitializeMPluginFunc)(

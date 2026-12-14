@@ -51,21 +51,18 @@ public:
   ServerTLSState(UsageEnvironment& env);
   virtual ~ServerTLSState();
 
-  void setCertificateAndPrivateKeyFileNames(char const* certFileName, char const* privKeyFileName);
   void assignStateFrom(ServerTLSState &from);
 
-  int accept(int socketNum); // returns: <0 (error), 0 (pending), >0 (success)
+  int accept(int socketNum,SSL_CTX *ctx); // returns: <0 (error), 0 (pending), >0 (success)
 
   Boolean tlsAcceptIsNeeded;
 
 #ifndef NO_OPENSSL
 private:
-  Boolean setup(int socketNum);
+  Boolean setup(int socketNum,SSL_CTX *ctx);
 
 private:
   UsageEnvironment& fEnv;
-  char const* fCertificateFileName;
-  char const* fPrivateKeyFileName;
 #endif
 };
 
@@ -280,8 +277,9 @@ protected:
   mutable std::recursive_mutex fClientSessions_mutex; // protects fClientSessions
   std::map<std::string,std::shared_ptr<ClientSession> > fClientSessions;
   u_int32_t fPreviousClientSessionId;
-  char const* fTLSCertificateFileName;
-  char const* fTLSPrivateKeyFileName;
+#ifndef NO_OPENSSL
+  SSL_CTX *fCtx = nullptr;
+#endif
 
   const unsigned int nr_of_workers;
   class Worker;

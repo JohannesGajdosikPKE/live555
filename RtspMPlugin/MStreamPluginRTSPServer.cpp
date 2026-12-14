@@ -3218,6 +3218,16 @@ const char *InitializeMPlugin(
               const MPluginParams &params) {
   OutPacketBuffer::maxSize = 4*1024*1024;
   if (0 == strcmp(interface_api_version_of_caller,rtc_media_lib_api_version)) {
+#ifndef NO_OPENSSL
+#if OPENSSL_VERSION_NUMBER >= 0x10100000L
+      // openssl of the plugin will not be initialized
+      // from some undefined config file from outside
+      // lying around somewhere in the file system in an unknown place:
+    OPENSSL_init_ssl(OPENSSL_INIT_NO_LOAD_CONFIG, NULL);
+#else
+    SSL_library_init();
+#endif
+#endif
       // unique_ptr so that threads will be stopped when closing the app
     static std::unique_ptr<PluginInstance> impl;
       // first close previous instance and free all ports

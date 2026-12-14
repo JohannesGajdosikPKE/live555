@@ -26,6 +26,10 @@ along with this library; if not, write to the Free Software Foundation, Inc.,
 #include <GroupsockHelper.hh>
 #include "ourMD5.hh"
 
+#ifndef NO_OPENSSL
+  #include <openssl/err.h>
+#endif
+
 ////////// ClientTLSState implementation //////////
 
 ClientTLSState::ClientTLSState(RTSPClient& client)
@@ -43,49 +47,39 @@ int ClientTLSState::connect(int socketNum) {
   if (!fHasBeenSetup && !setup(socketNum)) return -1; // error
   
   // Complete the SSL-level connection to the server:
-  int sslConnectResult = SSL_connect(fCon);
-  int sslGetErrorResult = SSL_get_error(fCon, sslConnectResult);
+  ERR_clear_error();
+  const int sslConnectResult = SSL_connect(fCon);
+  const int sslGetErrorResult = SSL_get_error(fCon, sslConnectResult);
 
   if (sslConnectResult > 0) {
     if (!fClient.verifyServerCertificate(fCon)) {
       fClient.envir() << "ClientTLSState::connect: Error: Certificate not accepted\n";
       return -1;
     }
-/*
-    X509* cert = SSL_get_peer_certificate(fCon);
-    if (!cert) {
-      fClient.envir() << "ClientTLSState::connect: Error: No certificate\n";
-      return -1;
+    const X509 *peer_cert = SSL_get0_peer_certificate(fCon);
+    if (!peer_cert) {
+      fClient.envir() << "WARNING: ClientTLSState::connect: No server certificate\n";
+    } else {
+      const X509_NAME *issuerName = X509_get_issuer_name(peer_cert);
+      if (!issuerName) {
+        fClient.envir() << "WARNING: ClientTLSState::connect: No issuer of the certificate -> is that a root certificate?\n";
+      } else {
+        char issuer[256] = {0};
+        X509_NAME_oneline(issuerName,issuer,sizeof(issuer));
+        char cnBuffer[256] = {0};
+        const int cnLen = X509_NAME_get_text_by_NID(issuerName, NID_commonName, cnBuffer, sizeof(cnBuffer));
+        if (cnLen < 0) {
+          fClient.envir() << "WARNING: ClientTLSState::connect: No CN found in the certificate " << issuer << "\n";
+        } else {
+          fClient.envir() << "ClientTLSState::connect: Certificate "  << issuer << " accepted: " << cnBuffer << "s\n";
+        }
+      }
     }
-    X509_NAME *issuerName = X509_get_issuer_name(cert);
-    if (!issuerName) {
-      fClient.envir() << "ClientTLSState::connect: Error: No issuer of the certificate -> is that a root certificate?\n";
-      return -1;
-    }
-    const char *issuer = X509_NAME_oneline(issuerName, 0, 0);
-    const int idx = X509_NAME_get_index_by_NID(issuerName, NID_commonName, -1);
-    if (idx < 0) {
-      fClient.envir() << "ClientTLSState::connect: Error: ClientTLSState::connect: Error: No CN in the certificate " << issuer << "\n";
-      return -1;
-    }
-    X509_NAME_ENTRY *e = X509_NAME_get_entry(issuerName, idx);
-    if (!e) {
-      fClient.envir() << "ClientTLSState::connect: Error: No X509_NAME_ENTRY in the certificate " << issuer << "\n";
-      return -1;
-    }
-    ASN1_STRING *as = X509_NAME_ENTRY_get_data(e);
-    if (!as) {
-      fClient.envir() << "ClientTLSState::connect: Error: No X509_NAME_ENTRY data in the certificate " << issuer << "\n";
-      return -1;
-    }
-    const char *cn = (const char*)(as->data);
-    fClient.envir() << "ClientTLSState::connect: Certificate "  << issuer << " accepted: " << cn << "s\n";
-*/
     return sslConnectResult; // connection has completed
-  } else if (sslConnectResult < 0
-	      && (sslGetErrorResult == SSL_ERROR_WANT_READ ||
-		  sslGetErrorResult == SSL_ERROR_WANT_WRITE)) {
-    // We need to wait until the socket is readable or writable:
+  } else if (sslConnectResult < 0 &&
+	           (sslGetErrorResult == SSL_ERROR_WANT_READ ||
+		          sslGetErrorResult == SSL_ERROR_WANT_WRITE)) {
+      // We need to wait until the socket is readable or writable:
     fClient.envir().taskScheduler()
       .setBackgroundHandling(socketNum,
 			     sslGetErrorResult == SSL_ERROR_WANT_READ ? SOCKET_READABLE : SOCKET_WRITABLE,
@@ -93,6 +87,52 @@ int ClientTLSState::connect(int socketNum) {
     return 0; // connection is pending
   } else {
     fClient.envir().setResultErrMsg("TLS connection to server failed: ", sslGetErrorResult);
+
+    const long verify_err = SSL_get_verify_result(fCon);
+    if (verify_err == X509_V_OK) {
+      fClient.envir() << "ClientTLSState::connect: Certificate verification failed: "  << sslGetErrorResult
+                      << ", SSL_get_verify_result returns no error\n";
+    } else {
+      const char* reason = X509_verify_cert_error_string(verify_err);
+      fClient.envir() << "ClientTLSState::connect: Certificate verification failed: "  << reason << " (Code: " << verify_err << ")\n";
+    }
+    for (;;) {
+        // will point to thread local storage:
+      const char* file = nullptr;
+      int line = 0;
+      const char* func = nullptr;
+      const char* data = nullptr;
+      int flags = 0;
+      const unsigned long errorCode = ERR_get_error_all(&file,&line,&func,&data,&flags);
+      if (errorCode == 0) break;
+      char errorBuffer[1024];
+      ERR_error_string_n(errorCode,errorBuffer,sizeof(errorBuffer));
+      fClient.envir() << "ClientTLSState::connect: OpenSSL Error Stack entry: "
+                      << errorBuffer 
+                      << " [file: " << (file ? file : "") 
+                      << ", line: " << line 
+                      << ", function: " << (func ? func : "") << "]";
+                     
+      if (data && (flags & ERR_TXT_STRING)) {
+        fClient.envir() << ", extra info from driver: \"" << data << "\"";
+      }
+      fClient.envir() << "\n";
+    }
+    const X509 *peer_cert = SSL_get0_peer_certificate(fCon);
+    if (!peer_cert) {
+      fClient.envir() << "WARNING: ClientTLSState::connect: No server certificate\n";
+    } else {
+      {
+        char subject[256] = {0};
+        X509_NAME_oneline(X509_get_subject_name(peer_cert), subject, sizeof(subject));
+        fClient.envir() << "server certificate subject: " << subject <<  "\n";
+      }
+      {
+        char issuer[256];
+        X509_NAME_oneline(X509_get_issuer_name(peer_cert), issuer, sizeof(issuer));
+        fClient.envir() << "server certificate issuer: " << issuer <<  "\n";
+      }
+    }
     return -1; // error
   }
 #else
@@ -101,22 +141,77 @@ int ClientTLSState::connect(int socketNum) {
 }
 
 #ifndef NO_OPENSSL
+
+static
+SSL_CTX *InitGlobalSSLClientContext(UsageEnvironment &env) {
+#if OPENSSL_VERSION_NUMBER < 0x30000000L
+  SSL_library_init();
+#else
+  OPENSSL_init_ssl(OPENSSL_INIT_NO_LOAD_CONFIG, NULL);
+#endif
+  SSL_METHOD const* meth = SSLv23_client_method();
+  if (meth == NULL) {
+    env << "InitGlobalSSLClientContext: SSLv23_client_method() failed\n";
+    return nullptr;
+  }
+
+  SSL_CTX *ctx = SSL_CTX_new(meth);
+  if (ctx == NULL) {
+    env << "InitGlobalSSLClientContext: SSL_CTX_new() failed\n";
+    return nullptr;
+  }
+  ERR_clear_error();
+#ifdef _WIN32
+  if (!SSL_CTX_load_verify_store(ctx, "org.openssl.winstore://")) {
+    env << "ERROR InitGlobalSSLClientContext: SSL_CTX_load_verify_store() failed\n";
+#else
+  if (!(
+        // Ubuntu, Debian, Gentoo, Arch (central directory)
+      SSL_CTX_load_verify_locations(ctx, NULL, "/etc/ssl/certs") ||
+        // Red Hat, Fedora, CentOS, RHEL (bundle)
+      SSL_CTX_load_verify_locations(ctx, "/etc/pki/tls/certs/ca-bundle.crt", NULL) ||
+        // OpenSUSE / SLES (other typical bundle path)
+      SSL_CTX_load_verify_locations(ctx, "/etc/ssl/ca-bundle.pem", NULL))) {
+    env << "ERROR InitGlobalSSLClientContext: SSL_CTX_load_verify_locations() failed\n";
+#endif
+    unsigned long errorCode;
+    const char* file;
+    int line;
+    const char *func;
+    const char *data;
+    int flags;
+    while ((errorCode = ERR_get_error_all(&file,&line,&func,&data,&flags)) != 0) {
+      char errorBuffer[256];
+      ERR_error_string_n(errorCode, errorBuffer, sizeof(errorBuffer));
+      errorBuffer[sizeof(errorBuffer)-1] = '\0';
+      env << errorBuffer << " File: " << file << " (Line " << line << "), Function: " << func;
+      if (data && (flags & ERR_TXT_STRING)) {
+        env << ", Data: " << data;
+      }
+      env << "\n";
+    }
+    return nullptr;
+  }
+    // enable certificate checking, whole chain:
+  SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, NULL);
+  return ctx;
+}
+
+static
+SSL_CTX *InitGlobalSSLClientContextSingleton(UsageEnvironment &env) {
+  SSL_CTX *const ctx = InitGlobalSSLClientContext(env);
+  if (!ctx) {
+    env << "InitGlobalSSLClientContext failed. "
+           "This is a severe ERROR, I will abort()\n";
+    abort();
+  }
+  return ctx;
+}
+
 Boolean ClientTLSState::setup(int socketNum) {
+  static SSL_CTX *const fCtx = InitGlobalSSLClientContextSingleton(fClient.envir());
+
   do {
-    initLibrary();
-
-    SSL_METHOD const* meth = SSLv23_client_method();
-    if (meth == NULL) {
-      fClient.envir() << "ClientTLSState::setup(" << socketNum << "): SSLv23_client_method() failed\n";
-      break;
-    }
-
-    fCtx = SSL_CTX_new(meth);
-    if (fCtx == NULL) {
-      fClient.envir() << "ClientTLSState::setup(" << socketNum << "): SSL_CTX_new() failed\n";
-      break;
-    }
-
     fCon = SSL_new(fCtx);
     if (fCon == NULL) {
       fClient.envir() << "ClientTLSState::setup(" << socketNum << "): SSL_new() failed\n";

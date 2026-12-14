@@ -49,12 +49,10 @@ protected: // we're an abstract base class
   virtual ~TLSState();
 
 #ifndef NO_OPENSSL
-  void initLibrary();
   void reset();
 
 protected:
   Boolean fHasBeenSetup;
-  SSL_CTX* fCtx;
   SSL* fCon;
 #endif
 };

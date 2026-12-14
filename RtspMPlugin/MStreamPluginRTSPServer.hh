@@ -21,8 +21,8 @@ along with this library; if not, write to the Free Software Foundation, Inc.,
 #ifndef _MEDIA_SERVER_PLUGIN_RTSP_SERVER_HH
 #define _MEDIA_SERVER_PLUGIN_RTSP_SERVER_HH
 
-#include "RTSPServer.hh"
 #include "IMStream.h"
+#include "RTSPServer.hh"
 
 #include <map>
 #include <set>
