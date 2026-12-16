@@ -1204,6 +1204,8 @@ void RTSPClientConnection::handleRequestBytesEndOfLoop(Boolean playAfterSetup,st
 #ifdef DEBUG
     fprintf(stderr, "sending response: %s", fResponseBuffer);
 #endif
+//    envir() << "RTSPClientConnection::handleRequestBytesEndOfLoop: "
+//            << fResponseBuffer << "\n";
     unsigned const numBytesToWrite = strlen((char*)fResponseBuffer);
     if (numBytesToWrite == 0) return; // emergency close of connection
     if (fOutputTLS->isNeeded) {

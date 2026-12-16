@@ -53,6 +53,7 @@ ServerTLSState::~ServerTLSState() {
 void ServerTLSState::assignStateFrom(ServerTLSState &from) {
 #ifndef NO_OPENSSL
   isNeeded = from.isNeeded; from.isNeeded = False;
+  tlsAcceptIsNeeded = from.tlsAcceptIsNeeded; from.tlsAcceptIsNeeded = False;
   fHasBeenSetup = from.fHasBeenSetup; from.fHasBeenSetup = False;
   fCon = from.fCon; from.fCon = nullptr;
 #endif
@@ -96,14 +97,13 @@ SSL_CTX *InitSSLServerContext(UsageEnvironment &env,char const* certFileName, ch
     env << "InitSSLServerContext: TLS_server_method() failed\n";
     return nullptr;
   }
-
-  SSL_CTX *ctx = SSL_CTX_new(meth);
-  if (ctx == NULL) {
+  std::unique_ptr<SSL_CTX, decltype(&SSL_CTX_free)> ctx(SSL_CTX_new(meth),SSL_CTX_free);
+  if (!ctx) {
     env << "InitSSLServerContext: SSL_CTX_new() failed\n";
     return nullptr;
   }
 
-  if (0 == SSL_CTX_set_min_proto_version(ctx, TLS1_3_VERSION)) {
+  if (0 == SSL_CTX_set_min_proto_version(ctx.get(), TLS1_3_VERSION)) {
     env << "InitSSLServerContext: SSL_CTX_set_min_proto_version(TLS1_3) failed\n";
     return nullptr;
   }
@@ -121,7 +121,7 @@ SSL_CTX *InitSSLServerContext(UsageEnvironment &env,char const* certFileName, ch
       using EVP_PKEY_ptr = std::unique_ptr <EVP_PKEY, decltype(&EVP_PKEY_free)>;
 
       BIO_ptr cert_bio(BIO_new_mem_buf((const void*) certFileName, -1), BIO_free);
-      if (!cert_bio.get()) {
+      if (!cert_bio) {
         env << "InitSSLServerContext: cert_bio creation failed\n";
         return nullptr;
       }
@@ -132,13 +132,13 @@ SSL_CTX *InitSSLServerContext(UsageEnvironment &env,char const* certFileName, ch
         return nullptr;
       }
 
-      if (SSL_CTX_use_certificate(ctx, cert.get()) != 1) {
+      if (SSL_CTX_use_certificate(ctx.get(), cert.get()) != 1) {
         env << "InitSSLServerContext: SSL_CTX_use_certificate() failed\n";
         return nullptr;
       }
 
       BIO_ptr pk_bio(BIO_new_mem_buf((const void*)privKeyFileName, -1), BIO_free);
-      if (!pk_bio.get()) {
+      if (!pk_bio) {
         env << "InitSSLServerContext: pk_bio creation failed\n";
         return nullptr;
       }
@@ -149,7 +149,7 @@ SSL_CTX *InitSSLServerContext(UsageEnvironment &env,char const* certFileName, ch
         return nullptr;
       }
 
-      if (SSL_CTX_use_PrivateKey(ctx, pkey.get()) != 1) {
+      if (SSL_CTX_use_PrivateKey(ctx.get(), pkey.get()) != 1) {
         env << "InitSSLServerContext: SSL_CTX_use_PrivateKey() failed\n";
         return nullptr;
       }
@@ -157,18 +157,22 @@ SSL_CTX *InitSSLServerContext(UsageEnvironment &env,char const* certFileName, ch
     }
     else
     {
-      if (SSL_CTX_use_certificate_chain_file(ctx, certFileName) != 1) {
+      if (SSL_CTX_use_certificate_chain_file(ctx.get(), certFileName) != 1) {
         env << "InitSSLServerContext: SSL_CTX_use_certificate_chain_file(" << certFileName << ") failed\n";
         return nullptr;
       }
 
-      if (SSL_CTX_use_PrivateKey_file(ctx, privKeyFileName, SSL_FILETYPE_PEM) != 1) {
+      if (SSL_CTX_use_PrivateKey_file(ctx.get(), privKeyFileName, SSL_FILETYPE_PEM) != 1) {
         env << "InitSSLServerContext: SSL_CTX_use_PrivateKey_file(" << privKeyFileName << ") failed\n";
         return nullptr;
       }
     }
-
-  return ctx;
+    // check if the private key matches the certificate:
+  if (SSL_CTX_check_private_key(ctx.get()) != 1) {
+    env << "InitSSLServerContext: SSL_CTX_check_private_key failed\n";
+    return nullptr;
+  }
+  return ctx.release();
 }
 
 Boolean ServerTLSState::setup(int socketNum,SSL_CTX *ctx) {
@@ -200,8 +204,8 @@ Boolean ServerTLSState::setup(int socketNum,SSL_CTX *ctx) {
     size_t len = BIO_get_mem_data(bio, &buf);
     if (len > sizeof(tmp)-2) len = sizeof(tmp)-2;
     memcpy(tmp,buf,len);
-    tmp[len-1] = '\n';
-    tmp[len] = '\0';
+    tmp[len] = '\n';
+    tmp[len+1] = '\0';
     BIO_free(bio);
     fEnv << tmp;
   }
@@ -747,19 +751,21 @@ void ClientConnection::incomingRequestHandler() {
   ACCOUNT_GUARD("CC::incomingRequestHandler",envir());
   int bytesRead;
 #ifndef NO_OPENSSL
-  if (fInputTLS->tlsAcceptIsNeeded) { // we need to successfully call fInputTLS->accept() first:
-    const int rc = fInputTLS->accept(fOurSocket,fOurServer.fCtx);
-    if (rc == 0) {
-      return; // we need to try again later
-    }
-    if (rc < 0) {
-      envir() << "ClientConnection(" << getId() << ")::incomingRequestHandler: "
-                 "fInputTLS->accept(" << fOurSocket << ") failed, client hangup\n";
-      handleRequestBytes(-1);
-      return;
-    }
+  if (fInputTLS->isNeeded) {
+    if (fInputTLS->tlsAcceptIsNeeded) { // we need to successfully call fInputTLS->accept() first:
+      const int rc = fInputTLS->accept(fOurSocket,fOurServer.fCtx);
+      if (rc == 0) {
+        return; // we need to try again later
+      }
+      if (rc < 0) {
+        envir() << "ClientConnection(" << getId() << ")::incomingRequestHandler: "
+                   "fInputTLS->accept(" << fOurSocket << ") failed, client hangup\n";
+        handleRequestBytes(-1);
+        return;
+      }
 
-    fInputTLS->tlsAcceptIsNeeded = False;
+      fInputTLS->tlsAcceptIsNeeded = False;
+    }
     // We can now read data, as usual:
 
     TimeAccounter::Guard guard(account_id_SSLr, envir());
