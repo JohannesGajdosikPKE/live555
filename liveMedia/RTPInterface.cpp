@@ -455,9 +455,11 @@ Boolean RTPInterface::sendDataOverTCP(int socketNum, TLSState* tlsState,
     if (tlsState->isOpen()) {
       sendResult = tlsState->write((char const*)data, dataSize);
     } else {
-      envir() << "RTPInterface::sendDataOverTCP2: "
-                 "FATAL: tlsState has been closed\n";
-      abort();
+      // The TLS session ends together with its connection, but we can still get here afterwards,
+      // e.g. to send a RTCP "BYE". Handle this like any other failed "send()":
+      envir() << "RTPInterface::sendDataOverTCP(" << socketNum << "): TLS session has been closed, removing socket\n";
+      removeStreamSocket(socketNum, 0xFF);
+      return False;
     }
 #endif
   } else {
@@ -484,9 +486,10 @@ Boolean RTPInterface::sendDataOverTCP(int socketNum, TLSState* tlsState,
         if (tlsState->isOpen()) {
           sendResult = tlsState->write((char const*)(&data[numBytesSentSoFar]), numBytesRemainingToSend);
         } else {
-          envir() << "RTPInterface::sendDataOverTCP1: "
-                     "FATAL: tlsState has been closed\n";
-          abort();
+          envir() << "RTPInterface::sendDataOverTCP(" << socketNum << "): TLS session has been closed, removing socket\n";
+          makeSocketNonBlocking(socketNum);
+          removeStreamSocket(socketNum, 0xFF);
+          return False;
         }
 #endif
       } else {

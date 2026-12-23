@@ -19,6 +19,9 @@ along with this library; if not, write to the Free Software Foundation, Inc.,
 // Implementation
 
 #include "TLSState.hh"
+#ifndef NO_OPENSSL
+  #include <openssl/err.h>
+#endif
 
 ////////// TLSState implementation //////////
 
@@ -38,6 +41,7 @@ TLSState::~TLSState() {
 
 int TLSState::write(const char* data, unsigned count) {
 #ifndef NO_OPENSSL
+  if (fCon == NULL) return -1; // the session has been reset
   return SSL_write(fCon, data, count);
 #else
   return -1;
@@ -46,6 +50,7 @@ int TLSState::write(const char* data, unsigned count) {
 
 int TLSState::read(u_int8_t* buffer, unsigned bufferSize) {
 #ifndef NO_OPENSSL
+  if (fCon == NULL) return -1; // the session has been reset
   int result = SSL_read(fCon, buffer, bufferSize);
   if (result <= 0) {
     if (SSL_get_error(fCon, result) == SSL_ERROR_WANT_READ) {
@@ -62,7 +67,13 @@ int TLSState::read(u_int8_t* buffer, unsigned bufferSize) {
 
 #ifndef NO_OPENSSL
 void TLSState::reset() {
-  if (fHasBeenSetup) SSL_shutdown(fCon);
+  if (fHasBeenSetup) {
+    SSL_shutdown(fCon);
+    // A failed shutdown leaves entries in this thread's error queue. They would make
+    // "SSL_get_error()" report a failure for other connections handled by the same thread:
+    ERR_clear_error();
+    fHasBeenSetup = False;
+  }
 
   if (fCon != NULL) { SSL_free(fCon); fCon = NULL; }
 }

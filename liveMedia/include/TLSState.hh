@@ -42,6 +42,7 @@ public:
   int read(u_int8_t* buffer, unsigned bufferSize);
 #ifndef NO_OPENSSL
   bool isOpen(void) const {return fCon;}
+  void reset(); // closes the TLS session; the next connection sets up a new one
 #endif
 
 protected: // we're an abstract base class
@@ -49,8 +50,6 @@ protected: // we're an abstract base class
   virtual ~TLSState();
 
 #ifndef NO_OPENSSL
-  void reset();
-
 protected:
   Boolean fHasBeenSetup;
   SSL* fCon;

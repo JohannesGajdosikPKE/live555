@@ -27,7 +27,20 @@ along with this library; if not, write to the Free Software Foundation, Inc.,
 #include "ourMD5.hh"
 
 #ifndef NO_OPENSSL
+  #ifdef _WIN32
+    #include <windows.h>
+    #include <wincrypt.h>
+    // <wincrypt.h> defines these as macros, OpenSSL uses them as type names:
+    #undef X509_NAME
+    #undef X509_EXTENSIONS
+    #undef PKCS7_SIGNER_INFO
+    #undef OCSP_REQUEST
+    #undef OCSP_RESPONSE
+    #include <mutex>
+    #include <vector>
+  #endif
   #include <openssl/err.h>
+  #include <openssl/x509v3.h>
 #endif
 
 ////////// ClientTLSState implementation //////////
@@ -94,7 +107,8 @@ int ClientTLSState::connect(int socketNum) {
                       << ", SSL_get_verify_result returns no error\n";
     } else {
       const char* reason = X509_verify_cert_error_string(verify_err);
-      fClient.envir() << "ClientTLSState::connect: Certificate verification failed: "  << reason << " (Code: " << verify_err << ")\n";
+      fClient.envir() << "ClientTLSState::connect: Certificate verification failed: "  << reason << " (Code: " << (int)verify_err << ")\n";
+      fClient.serverCertificateRejected(fCon, verify_err);
     }
     for (;;) {
         // will point to thread local storage:
@@ -142,6 +156,126 @@ int ClientTLSState::connect(int socketNum) {
 
 #ifndef NO_OPENSSL
 
+#ifdef _WIN32
+typedef std::vector<X509*> CertList;
+
+static HCERTSTORE openMachineStore(wchar_t const* name) {
+  return CertOpenStore(CERT_STORE_PROV_SYSTEM_W, 0, 0,
+                       CERT_SYSTEM_STORE_LOCAL_MACHINE | CERT_STORE_READONLY_FLAG | CERT_STORE_OPEN_EXISTING_FLAG,
+                       name);
+}
+
+static void readCertificates(HCERTSTORE from, CertList& to) {
+  PCCERT_CONTEXT context = NULL;
+  while ((context = CertEnumCertificatesInStore(from, context)) != NULL) {
+    const unsigned char* der = context->pbCertEncoded; // a copy, because "d2i_X509()" advances it
+    X509* cert = d2i_X509(NULL, &der, context->cbCertEncoded);
+    if (cert != NULL) to.push_back(cert); // else: OpenSSL can't parse it, so it can't be used
+  }
+}
+
+static bool isIssuedByOneOf(X509* cert, CertList const& issuers) {
+  for (size_t i = 0; i < issuers.size(); ++i) {
+    if (X509_check_issued(issuers[i], cert) == X509_V_OK
+        && X509_verify(cert, X509_get0_pubkey(issuers[i])) == 1) return true;
+  }
+  return false;
+}
+
+static bool hasSubjectOfOneOf(X509* cert, CertList const& others, bool sameKeyOnly) {
+  for (size_t i = 0; i < others.size(); ++i) {
+    if (X509_NAME_cmp(X509_get_subject_name(cert), X509_get_subject_name(others[i])) == 0
+        && (!sameKeyOnly || EVP_PKEY_eq(X509_get0_pubkey(cert), X509_get0_pubkey(others[i])) == 1)) return true;
+  }
+  return false;
+}
+
+// OpenSSL's default security level (2) rejects chains with less than 112 bits of security, e.g. SHA-1 or RSA 1024.
+static bool isTooWeak(X509* cert) {
+  int signatureBits = 0;
+  return X509_get_signature_info(cert, NULL, NULL, &signatureBits, NULL) != 1 || signatureBits < 112
+         || EVP_PKEY_get_security_bits(X509_get0_pubkey(cert)) < 112;
+}
+
+// Trust comes only from "roots". "intermediates" can complete a chain if the server doesn't send all of
+// its certificates. OpenSSL prefers the certificates in this store to the ones sent by the server
+// and may not try the alternatives, so an unsuitable intermediate would break a chain that is valid without it.
+static X509_STORE* newTrustStore(HCERTSTORE roots, HCERTSTORE intermediates) {
+  X509_STORE* store = X509_STORE_new();
+  if (store == NULL) return NULL;
+
+  CertList trusted, candidates, usable;
+  readCertificates(roots, trusted);
+  if (intermediates != NULL) readCertificates(intermediates, candidates);
+
+  for (size_t i = 0; i < trusted.size(); ++i) X509_STORE_add_cert(store, trusted[i]);
+
+  for (size_t i = 0; i < candidates.size(); ++i) {
+    X509* cert = candidates[i];
+    if (X509_self_signed(cert, 0) != 0 // would become trusted
+        || X509_cmp_current_time(X509_get0_notBefore(cert)) >= 0
+        || X509_cmp_current_time(X509_get0_notAfter(cert)) <= 0
+        || isTooWeak(cert)
+        || hasSubjectOfOneOf(cert, trusted, false)) { // would hide the real root
+      X509_free(cert);
+      candidates[i] = NULL;
+    }
+  }
+
+  // Add only certificates that lead to a root, starting with those issued by a root itself, and only one
+  // for each subject and key. So certificates that have issued each other can't form a loop:
+  bool added;
+  do {
+    added = false;
+    for (size_t i = 0; i < candidates.size(); ++i) {
+      X509* cert = candidates[i];
+      if (cert == NULL || hasSubjectOfOneOf(cert, usable, true)) continue;
+      if (!isIssuedByOneOf(cert, trusted) && !isIssuedByOneOf(cert, usable)) continue;
+      X509_STORE_add_cert(store, cert);
+      usable.push_back(cert);
+      candidates[i] = NULL;
+      added = true;
+    }
+  } while (added);
+
+  // "store" holds its own references:
+  for (size_t i = 0; i < trusted.size(); ++i) X509_free(trusted[i]);
+  for (size_t i = 0; i < usable.size(); ++i) X509_free(usable[i]);
+  for (size_t i = 0; i < candidates.size(); ++i) X509_free(candidates[i]);
+  ERR_clear_error(); // left over from certificates that OpenSSL can't parse
+  return store;
+}
+
+// Reads the certificate stores of the local machine. OpenSSL's "org.openssl.winstore://" would also trust
+// the root certificates of the user account that runs the process.
+static X509_STORE* newMachineTrustStore(UsageEnvironment& env) {
+  HCERTSTORE roots = openMachineStore(L"ROOT");
+  if (roots == NULL) {
+    env << "ERROR newMachineTrustStore: can't open the certificate store ROOT: " << (unsigned)GetLastError() << "\n";
+    return NULL;
+  }
+  HCERTSTORE intermediates = openMachineStore(L"CA");
+  if (intermediates == NULL) {
+    env << "WARNING newMachineTrustStore: can't open the certificate store CA: " << (unsigned)GetLastError() << "\n";
+  }
+  X509_STORE* store = newTrustStore(roots, intermediates);
+  if (store == NULL) env << "ERROR newMachineTrustStore: can't create the trust store\n";
+  if (intermediates != NULL) CertCloseStore(intermediates, 0);
+  CertCloseStore(roots, 0);
+  return store;
+}
+
+// Building the trust store is expensive, so all connections share one. Certificates that are installed or
+// expire later are only noticed after a restart.
+static X509_STORE* sharedMachineTrustStore(UsageEnvironment& env) {
+  static std::mutex mutex; // clients can run in several threads
+  static X509_STORE* store = NULL;
+  std::lock_guard<std::mutex> lock(mutex);
+  if (store == NULL) store = newMachineTrustStore(env); // after a failure, the next connection tries again
+  return store;
+}
+#endif
+
 static
 SSL_CTX *InitGlobalSSLClientContext(UsageEnvironment &env) {
 #if OPENSSL_VERSION_NUMBER < 0x30000000L
@@ -160,11 +294,13 @@ SSL_CTX *InitGlobalSSLClientContext(UsageEnvironment &env) {
     env << "InitGlobalSSLClientContext: SSL_CTX_new() failed\n";
     return nullptr;
   }
+  if (!SSL_CTX_set_min_proto_version(ctx, TLS1_3_VERSION)) {
+    env << "InitGlobalSSLClientContext: SSL_CTX_set_min_proto_version() failed\n";
+    SSL_CTX_free(ctx);
+    return nullptr;
+  }
   ERR_clear_error();
-#ifdef _WIN32
-  if (!SSL_CTX_load_verify_store(ctx, "org.openssl.winstore://")) {
-    env << "ERROR InitGlobalSSLClientContext: SSL_CTX_load_verify_store() failed\n";
-#else
+#ifndef _WIN32 // On Windows, "setup()" attaches the trust store: a failure here would end the process
   if (!(
         // Ubuntu, Debian, Gentoo, Arch (central directory)
       SSL_CTX_load_verify_locations(ctx, NULL, "/etc/ssl/certs") ||
@@ -173,7 +309,6 @@ SSL_CTX *InitGlobalSSLClientContext(UsageEnvironment &env) {
         // OpenSUSE / SLES (other typical bundle path)
       SSL_CTX_load_verify_locations(ctx, "/etc/ssl/ca-bundle.pem", NULL))) {
     env << "ERROR InitGlobalSSLClientContext: SSL_CTX_load_verify_locations() failed\n";
-#endif
     unsigned long errorCode;
     const char* file;
     int line;
@@ -192,6 +327,7 @@ SSL_CTX *InitGlobalSSLClientContext(UsageEnvironment &env) {
     }
     return nullptr;
   }
+#endif
     // enable certificate checking, whole chain:
   SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, NULL);
   return ctx;
@@ -217,6 +353,12 @@ Boolean ClientTLSState::setup(int socketNum) {
       fClient.envir() << "ClientTLSState::setup(" << socketNum << "): SSL_new() failed\n";
       break;
     }
+
+#ifdef _WIN32
+    X509_STORE* trustStore = sharedMachineTrustStore(fClient.envir());
+    if (trustStore == NULL) break;
+    SSL_set1_verify_cert_store(fCon, trustStore); // "fCon" holds its own reference
+#endif
 
     BIO* bio = BIO_new_socket(socketNum, BIO_NOCLOSE);
     SSL_set_bio(fCon, bio, bio);
@@ -1095,6 +1237,12 @@ Boolean RTSPClient::isRTSPClient() const {
 }
 
 void RTSPClient::resetTCPSockets() {
+#ifndef NO_OPENSSL
+  // End the TLS sessions while their sockets are still open. A new connection needs a new session:
+  fTLS.reset();
+  fPOSTSocketTLS.reset();
+#endif
+  fOutputTLS = &fTLS; // until RTSP-over-HTTPS opens its second connection again
   if (fInputSocketNum >= 0) {
     RTPInterface::clearServerRequestAlternativeByteHandler(envir(), fInputSocketNum); // in case we were receiving RTP-over-TCP
     envir().taskScheduler().disableBackgroundHandling(fInputSocketNum);

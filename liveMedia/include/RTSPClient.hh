@@ -215,6 +215,10 @@ public:
 
 #ifndef NO_OPENSSL
   virtual bool verifyServerCertificate(const SSL *ssl) {return true;}
+      // called after a successful TLS handshake; the certificate chain has already been verified
+  virtual void serverCertificateRejected(const SSL *ssl, long verifyResult) {}
+      // called if the TLS handshake failed because the server certificate was not accepted;
+      // "verifyResult" is an X509_V_ERR_* code. Do not delete the client in here.
 #endif
   static unsigned responseBufferSize;
 
