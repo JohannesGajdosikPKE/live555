@@ -102,6 +102,10 @@ int ClientTLSState::connect(int socketNum) {
       env << "ERROR: ClientTLSState::connect: Certificate not accepted\n";
       return -1;
     }
+    // Which version is used depends on the server, see "SSL_CTX_set_min_proto_version()" below:
+    env << "ClientTLSState::connect: TLS connection to "
+        << AddressString(fClient.fServerAddress).val() << ":" << ntohs(portNum(fClient.fServerAddress))
+        << " established: " << SSL_get_version(fCon) << ", cipher " << SSL_get_cipher_name(fCon) << "\n";
     const X509 *peer_cert = SSL_get0_peer_certificate(fCon);
     if (!peer_cert) {
       env << "WARNING: ClientTLSState::connect: No server certificate\n";
