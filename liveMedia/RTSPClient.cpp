@@ -55,6 +55,38 @@ ClientTLSState::ClientTLSState(RTSPClient& client)
 ClientTLSState::~ClientTLSState() {
 }
 
+#ifndef NO_OPENSSL
+static Boolean serverHasAnswered(SSL* ssl) {
+  return BIO_number_read(SSL_get_rbio(ssl)) > 0;
+}
+
+// Returns a readable reason for a failed handshake, or NULL if only the system error explains it.
+// "versionRefused" is set if the server has told us that it does not support our TLS version.
+static char const* handshakeFailureReason(SSL* ssl, int sslError, Boolean& versionRefused) {
+  versionRefused = False;
+
+  unsigned long const errorCode = ERR_peek_error();
+  if ((sslError == SSL_ERROR_SYSCALL && errorCode == 0) || ERR_SYSTEM_ERROR(errorCode)) return NULL;
+
+  if (ERR_GET_LIB(errorCode) == ERR_LIB_SSL) {
+    switch (ERR_GET_REASON(errorCode)) {
+      case SSL_R_UNEXPECTED_EOF_WHILE_READING:
+        return serverHasAnswered(ssl) ? "server closed the connection during the handshake"
+                                      : "server closed the connection before answering";
+      case SSL_R_TLSV1_ALERT_PROTOCOL_VERSION:
+      case SSL_R_UNSUPPORTED_PROTOCOL:
+        versionRefused = True;
+        return "server does not support the offered TLS version";
+      case SSL_R_WRONG_VERSION_NUMBER:
+        return "server did not answer with TLS";
+    }
+  }
+
+  char const* const reason = ERR_reason_error_string(errorCode);
+  return reason != NULL ? reason : "unknown error";
+}
+#endif
+
 int ClientTLSState::connect(int socketNum) {
 #ifndef NO_OPENSSL
   if (!fHasBeenSetup && !setup(socketNum)) return -1; // error
@@ -64,27 +96,28 @@ int ClientTLSState::connect(int socketNum) {
   const int sslConnectResult = SSL_connect(fCon);
   const int sslGetErrorResult = SSL_get_error(fCon, sslConnectResult);
 
+  UsageEnvironment &env(fClient.envir());
   if (sslConnectResult > 0) {
     if (!fClient.verifyServerCertificate(fCon)) {
-      fClient.envir() << "ClientTLSState::connect: Error: Certificate not accepted\n";
+      env << "ERROR: ClientTLSState::connect: Certificate not accepted\n";
       return -1;
     }
     const X509 *peer_cert = SSL_get0_peer_certificate(fCon);
     if (!peer_cert) {
-      fClient.envir() << "WARNING: ClientTLSState::connect: No server certificate\n";
+      env << "WARNING: ClientTLSState::connect: No server certificate\n";
     } else {
       const X509_NAME *issuerName = X509_get_issuer_name(peer_cert);
       if (!issuerName) {
-        fClient.envir() << "WARNING: ClientTLSState::connect: No issuer of the certificate -> is that a root certificate?\n";
+        env << "WARNING: ClientTLSState::connect: No issuer of the certificate -> is that a root certificate?\n";
       } else {
         char issuer[256] = {0};
         X509_NAME_oneline(issuerName,issuer,sizeof(issuer));
         char cnBuffer[256] = {0};
         const int cnLen = X509_NAME_get_text_by_NID(issuerName, NID_commonName, cnBuffer, sizeof(cnBuffer));
         if (cnLen < 0) {
-          fClient.envir() << "WARNING: ClientTLSState::connect: No CN found in the certificate " << issuer << "\n";
+          env << "WARNING: ClientTLSState::connect: No CN found in the certificate " << issuer << "\n";
         } else {
-          fClient.envir() << "ClientTLSState::connect: Certificate "  << issuer << " accepted: " << cnBuffer << "s\n";
+          env << "ClientTLSState::connect: Certificate "  << issuer << " accepted: " << cnBuffer << "s\n";
         }
       }
     }
@@ -93,22 +126,40 @@ int ClientTLSState::connect(int socketNum) {
 	           (sslGetErrorResult == SSL_ERROR_WANT_READ ||
 		          sslGetErrorResult == SSL_ERROR_WANT_WRITE)) {
       // We need to wait until the socket is readable or writable:
-    fClient.envir().taskScheduler()
+    env.taskScheduler()
       .setBackgroundHandling(socketNum,
 			     sslGetErrorResult == SSL_ERROR_WANT_READ ? SOCKET_READABLE : SOCKET_WRITABLE,
            [client=&fClient](int mask){RTSPClient::connectionHandler(client,mask);});
     return 0; // connection is pending
   } else {
-    fClient.envir().setResultErrMsg("TLS connection to server failed: ", sslGetErrorResult);
+    int const systemError = env.getErrno(); // read it first, other calls can change it
+    AddressString const serverAddress(fClient.fServerAddress);
+    unsigned const serverPort = ntohs(portNum(fClient.fServerAddress));
 
     const long verify_err = SSL_get_verify_result(fCon);
-    if (verify_err == X509_V_OK) {
-      fClient.envir() << "ClientTLSState::connect: Certificate verification failed: "  << sslGetErrorResult
-                      << ", SSL_get_verify_result returns no error\n";
-    } else {
+    if (verify_err != X509_V_OK) {
       const char* reason = X509_verify_cert_error_string(verify_err);
-      fClient.envir() << "ClientTLSState::connect: Certificate verification failed: "  << reason << " (Code: " << (int)verify_err << ")\n";
+      env.setResultMsg("Server certificate rejected: ", reason);
+      env << "ERROR: ClientTLSState::connect: Server certificate of " << serverAddress.val() << ":" << serverPort
+          << " rejected: " << reason << " (code " << (int)verify_err << ")\n";
       fClient.serverCertificateRejected(fCon, verify_err);
+    } else {
+      Boolean versionRefused;
+      const char* reason = handshakeFailureReason(fCon, sslGetErrorResult, versionRefused);
+      if (reason != NULL) {
+        env.setResultMsg("TLS handshake failed: ", reason);
+      } else {
+        env.setResultErrMsg("TLS handshake failed: ", systemError);
+      }
+      env << "ERROR: ClientTLSState::connect: Connection to " << serverAddress.val() << ":" << serverPort << " failed: " << env.getResultMsg();
+      if (SSL_get_min_proto_version(fCon) == TLS1_3_VERSION) {
+        if (versionRefused) {
+          env << " (offered: TLS 1.3 only)";
+        } else if (!serverHasAnswered(fCon)) { // some servers just close the connection if they do not support it
+          env << " (offered: TLS 1.3 only, the server may not support it on this port)";
+        }
+      }
+      env << "\n";
     }
     for (;;) {
         // will point to thread local storage:
@@ -121,31 +172,23 @@ int ClientTLSState::connect(int socketNum) {
       if (errorCode == 0) break;
       char errorBuffer[1024];
       ERR_error_string_n(errorCode,errorBuffer,sizeof(errorBuffer));
-      fClient.envir() << "ClientTLSState::connect: OpenSSL Error Stack entry: "
-                      << errorBuffer 
-                      << " [file: " << (file ? file : "") 
-                      << ", line: " << line 
-                      << ", function: " << (func ? func : "") << "]";
-                     
+      env << " ClientTLSState::connect: OpenSSL error buffer: " << errorBuffer
+          << " [file: " << (file ? file : "")
+          << ", line: " << line << "]";
       if (data && (flags & ERR_TXT_STRING)) {
-        fClient.envir() << ", extra info from driver: \"" << data << "\"";
+        env << ", extra info: \"" << data << "\"";
       }
-      fClient.envir() << "\n";
+      env << "\n";
     }
-    const X509 *peer_cert = SSL_get0_peer_certificate(fCon);
-    if (!peer_cert) {
-      fClient.envir() << "WARNING: ClientTLSState::connect: No server certificate\n";
-    } else {
-      {
-        char subject[256] = {0};
-        X509_NAME_oneline(X509_get_subject_name(peer_cert), subject, sizeof(subject));
-        fClient.envir() << "server certificate subject: " << subject <<  "\n";
-      }
-      {
-        char issuer[256];
-        X509_NAME_oneline(X509_get_issuer_name(peer_cert), issuer, sizeof(issuer));
-        fClient.envir() << "server certificate issuer: " << issuer <<  "\n";
-      }
+    // "SSL_get0_peer_certificate()" returns NULL for a rejected certificate, the received chain still has it:
+    STACK_OF(X509)* const chain = SSL_get_peer_cert_chain(fCon);
+    if (chain != NULL && sk_X509_num(chain) > 0) {
+      const X509* peer_cert = sk_X509_value(chain, 0);
+      char name[256] = {0};
+      X509_NAME_oneline(X509_get_subject_name(peer_cert), name, sizeof(name));
+      env << "ClientTLSState::connect: Server certificate subject: " << name << "\n";
+      X509_NAME_oneline(X509_get_issuer_name(peer_cert), name, sizeof(name));
+      env << "ClientTLSState::connect: Server certificate issuer: " << name << "\n";
     }
     return -1; // error
   }
@@ -283,20 +326,15 @@ SSL_CTX *InitGlobalSSLClientContext(UsageEnvironment &env) {
 #else
   OPENSSL_init_ssl(OPENSSL_INIT_NO_LOAD_CONFIG, NULL);
 #endif
-  SSL_METHOD const* meth = SSLv23_client_method();
+  SSL_METHOD const* meth = TLS_client_method();
   if (meth == NULL) {
-    env << "InitGlobalSSLClientContext: SSLv23_client_method() failed\n";
+    env << "InitGlobalSSLClientContext: TLS_client_method() failed\n";
     return nullptr;
   }
 
   SSL_CTX *ctx = SSL_CTX_new(meth);
   if (ctx == NULL) {
     env << "InitGlobalSSLClientContext: SSL_CTX_new() failed\n";
-    return nullptr;
-  }
-  if (!SSL_CTX_set_min_proto_version(ctx, TLS1_3_VERSION)) {
-    env << "InitGlobalSSLClientContext: SSL_CTX_set_min_proto_version() failed\n";
-    SSL_CTX_free(ctx);
     return nullptr;
   }
   ERR_clear_error();
@@ -1297,10 +1335,10 @@ int RTSPClient::openConnection() {
     if (connectResult < 0) break;
     else if (connectResult > 0) {
       if (fInputTLS->isNeeded) {
-	// We need to complete an additional TLS connection:
-	connectResult = fInputTLS->connect(fInputSocketNum);
-	if (connectResult < 0) break;
-	if (connectResult > 0 && fVerbosityLevel >= 1) envir() << "...TLS connection completed\n";
+        // We need to complete an additional TLS connection:
+        connectResult = fInputTLS->connect(fInputSocketNum);
+        if (connectResult < 0) break;
+        if (connectResult > 0 && fVerbosityLevel >= 1) envir() << "...TLS connection completed\n";
       }
 
       if (connectResult > 0 && fVerbosityLevel >= 1) envir() << "...local connection opened\n";
@@ -1316,7 +1354,7 @@ int RTSPClient::openConnection() {
 int RTSPClient::connectToServer(int socketNum, portNumBits remotePortNum) {
   setPortNum(fServerAddress, htons(remotePortNum));
   if (fVerbosityLevel >= 1) {
-    envir() << "Connecting to " << AddressString(fServerAddress).val() << ", port " << remotePortNum << " on socket " << socketNum << "...\n";
+    envir() << "RTSPClient::connectToServer(" << AddressString(fServerAddress).val() << "," << remotePortNum << "): connecting on socket " << socketNum;
   }
   if (connect(socketNum, (struct sockaddr*)&fServerAddress, addressSize(fServerAddress)) != 0) {
     int const err = envir().getErrno();
@@ -1327,9 +1365,10 @@ int RTSPClient::connectToServer(int socketNum, portNumBits remotePortNum) {
       return 0;
     }
     envir().setResultErrMsg("connect() failed: ");
-    if (fVerbosityLevel >= 1) envir() << "..." << envir().getResultMsg() << "\n";
+    if (fVerbosityLevel >= 1) envir() << "..." << envir().getResultMsg();
     return -1;
   }
+  if (fVerbosityLevel >= 1) envir() << "\n";
 
   // The connection succeeded.  Arrange to handle responses to requests sent on it:
   envir().taskScheduler().setBackgroundHandling(fInputSocketNum, SOCKET_READABLE|SOCKET_EXCEPTION,
@@ -1930,10 +1969,10 @@ void RTSPClient::responseHandlerForHTTP_GET1(int responseCode, char* responseStr
     if (connectResult < 0) break; // an error occurred
     else if (connectResult > 0) {
       if (fOutputTLS->isNeeded) {
-	// We need to complete an additional TLS connection:
-	connectResult = fOutputTLS->connect(fOutputSocketNum);
-	if (connectResult < 0) break;
-	if (connectResult > 0 && fVerbosityLevel >= 1) envir() << "...TLS connection completed\n";
+        // We need to complete an additional TLS connection:
+        connectResult = fOutputTLS->connect(fOutputSocketNum);
+        if (connectResult < 0) break;
+        if (connectResult > 0 && fVerbosityLevel >= 1) envir() << "...TLS connection completed\n";
       }
 
       if (connectResult > 0 && fVerbosityLevel >= 1) envir() << "...local connection opened\n";
@@ -2011,11 +2050,11 @@ void RTSPClient::connectionHandler1() {
       if (tlsConnectResult < 0) break; // error in TLS connection
       if (tlsConnectResult > 0 && fVerbosityLevel >= 1) envir() << "...TLS connection completed\n";
       if (tlsConnectResult == 0) {
-	// The connection is still pending.  Continue deferring...
-	while ((request = tmpRequestQueue.dequeue()) != NULL) {
-	  fRequestsAwaitingConnection.enqueue(request);
-	}
-	return;
+        // The connection is still pending.  Continue deferring...
+        while ((request = tmpRequestQueue.dequeue()) != NULL) {
+          fRequestsAwaitingConnection.enqueue(request);
+        }
+        return;
       }
     }
 
